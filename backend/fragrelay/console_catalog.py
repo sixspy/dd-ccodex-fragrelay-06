@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from backend.fragrelay import db
-from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst import bitmap, window_policy
 from backend.fragrelay.mesh import gateway_registry
 from backend.fragrelay.relay import journal_reader
 
@@ -44,6 +44,7 @@ def describe_session_state(session_key: str) -> dict[str, Any]:
         return {
             "found": True,
             "session": db.row_to_dict(sess),
+            "window": window_policy.window_status(sess),
             "bitmap": bitmap.snapshot(conn, sid),
             "journal": journal_reader.list_events(session_id=sid, limit=20),
         }

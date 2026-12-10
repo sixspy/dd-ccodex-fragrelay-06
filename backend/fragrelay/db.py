@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generator, Iterable, Mapping, Sequence
@@ -151,6 +153,13 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS operator_tokens (
+        token TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_frag_session ON fragment_ingress(session_id);
     """,
     """
@@ -165,6 +174,13 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 _local = threading.local()
+_pool_lock = threading.Lock()
+_pool: queue.LifoQueue | None = None
+_pool_path: str | None = None
+_POOL_MAX = 32
+# 进程内写互斥：SQLite 本就单写者，让等待发生在进程内（即时唤醒），
+# 避免 64 路并发在 SQLite 忙等睡眠轮询（最长 25ms/次）上排成秒级车队。
+_write_mutex = threading.RLock()
 
 
 def db_path() -> Path:
@@ -182,6 +198,9 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # WAL 下 NORMAL 仍保证崩溃不损坏（检查点时才落盘），
+    # 避免每次提交 fsync 造成写锁车队（压测尾延迟来源）。
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -199,17 +218,79 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
             conn.close()
 
 
+def _get_pool() -> queue.LifoQueue:
+    """按库路径缓存的连接池：WAL 下最后一个连接关闭会触发检查点，
+    每事务开闭连接等于每事务全量检查点（压测尾延迟与锁车队根源）。"""
+    global _pool, _pool_path
+    path = str(db_path())
+    with _pool_lock:
+        if _pool is None or _pool_path != path:
+            if _pool is not None:
+                _drain_pool(_pool)
+            _pool = queue.LifoQueue(maxsize=_POOL_MAX)
+            _pool_path = path
+        return _pool
+
+
+def _drain_pool(pool: queue.LifoQueue) -> None:
+    while True:
+        try:
+            conn = pool.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """拿写锁：busy_timeout=0 立即失败 + 进程内紧轮询重试。
+
+    跨进程竞争 WAL 写锁时，sqlite 默认忙等回调按指数退避睡眠（上限数十 ms），
+    64 路争用会排成秒级车队；改为 Python 侧 1~10ms 轮询，交接开销降到毫秒级。
+    """
+    conn.execute("PRAGMA busy_timeout=0")
+    attempts = 0
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempts >= 400:
+                raise
+            time.sleep(0.001 * min(attempts + 1, 10))
+            attempts += 1
+
+
 @contextmanager
-def transaction() -> Generator[sqlite3.Connection, None, None]:
-    conn = connect()
+def transaction(immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
+    pool = _get_pool()
     try:
+        conn = pool.get_nowait()
+    except queue.Empty:
+        conn = connect()
+    if immediate:
+        _write_mutex.acquire()
+    else:
+        conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        if immediate:
+            # 检查-写入必须与其它写事务互斥（如超时窗判定后再落库），
+            # 否则两路并发可在彼此提交前同时通过检查、双双并入。
+            _begin_immediate(conn)
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if immediate:
+            _write_mutex.release()
+        try:
+            pool.put_nowait(conn)
+        except queue.Full:
+            conn.close()
 
 
 def fetch_one(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
@@ -252,6 +333,12 @@ def journal_event(conn: sqlite3.Connection, session_id: int, event_code: str, de
 
 
 def reset_database_for_tests() -> None:
+    global _pool, _pool_path
+    with _pool_lock:
+        if _pool is not None:
+            _drain_pool(_pool)
+        _pool = None
+        _pool_path = None
     path = db_path()
     if path.exists():
         path.unlink()

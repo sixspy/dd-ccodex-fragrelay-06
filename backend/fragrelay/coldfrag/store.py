@@ -8,6 +8,27 @@ from typing import Any
 from backend.fragrelay import db
 
 
+def store_residual_conn(
+    conn,
+    session_key: str,
+    seq_no: int,
+    payload_b64: str,
+    gateway_code: str,
+    reason: str,
+    ttl_hours: int = 72,
+) -> int:
+    """在既有事务连接上写冷库，返回新行 id（供主写路径同源落库）。"""
+    expires = (datetime.utcnow() + timedelta(hours=ttl_hours)).isoformat()
+    return db.execute(
+        conn,
+        """
+        INSERT INTO cold_fragments(session_key, seq_no, payload_b64, reason, gateway_code, expires_at)
+        VALUES (?,?,?,?,?,?)
+        """,
+        (session_key, seq_no, payload_b64, reason, gateway_code, expires),
+    )
+
+
 def store_residual(
     session_key: str,
     seq_no: int,
@@ -16,16 +37,8 @@ def store_residual(
     reason: str,
     ttl_hours: int = 72,
 ) -> dict[str, Any]:
-    expires = (datetime.utcnow() + timedelta(hours=ttl_hours)).isoformat()
     with db.transaction() as conn:
-        rid = db.execute(
-            conn,
-            """
-            INSERT INTO cold_fragments(session_key, seq_no, payload_b64, reason, gateway_code, expires_at)
-            VALUES (?,?,?,?,?,?)
-            """,
-            (session_key, seq_no, payload_b64, reason, gateway_code, expires),
-        )
+        rid = store_residual_conn(conn, session_key, seq_no, payload_b64, gateway_code, reason, ttl_hours)
         row = db.fetch_one(conn, "SELECT * FROM cold_fragments WHERE id=?", (rid,))
         return db.row_to_dict(row) or {}
 

@@ -401,6 +401,8 @@ createApp({
     const airRows = ref([]);
     const previewKey = ref('MSG-SEED-001');
     const previewData = ref(null);
+    const lastSubmit = ref('');
+    const lastSubmitOk = ref(false);
 
     const burstForm = ref({
       session_key: 'MSG-LIVE-' + Date.now(),
@@ -534,6 +536,17 @@ createApp({
       try {
         const res = await api('/api/burst/ingest', { method: 'POST', body: JSON.stringify(body) });
         burstForm.value.seq_no += 1;
+        if (res.status === 'diverted_to_cold') {
+          lastSubmit.value = '超时残片已转残片冷库隔离（' + (res.reason || '') + '），正式报文零增';
+          lastSubmitOk.value = false;
+          await refreshCold();
+        } else if (res.status === 'duplicate') {
+          lastSubmit.value = '重复片，已忽略';
+          lastSubmitOk.value = false;
+        } else {
+          lastSubmit.value = res.promoted ? '已齐套并升册正式报文' : '已受理 ' + (res.bitmap ? res.bitmap.received_count + '/' + res.bitmap.total_fragments : '');
+          lastSubmitOk.value = true;
+        }
         if (res.promoted) await refreshFormal();
         await refreshBurst();
       } catch (e) {
@@ -565,7 +578,7 @@ createApp({
     return {
       token, page, operator, error, loading, loginForm, gateways,
       recentFrags, openSessions, bitmapBoard, formalList, coldData, airRows,
-      previewKey, previewData, burstForm, navItems,
+      previewKey, previewData, burstForm, navItems, lastSubmit, lastSubmitOk,
       doLogin, logout, submitBurst, refreshAll, loadPreview, PAGE_META,
       previewAssembledText, bitmapLabel, missingLabel,
       fmtLatency_0, fmtLatency_1, fmtLatency_2,
@@ -621,6 +634,7 @@ createApp({
             <label>载荷明文</label>
             <textarea v-model="burstForm.payload_text" rows="3"></textarea>
             <button class="primary" :disabled="loading" @click="submitBurst">投喂本片</button>
+            <p v-if="lastSubmit" :class="['tag', lastSubmitOk ? 'ok' : 'warn']" style="margin-top:10px">{{ lastSubmit }}</p>
           </div>
           <div class="card">
             <h2>最近入站片</h2>

@@ -11,7 +11,6 @@ from fastapi import HTTPException, status
 from backend.fragrelay import db
 
 SESSION_COOKIE = "fragrelay_sess"
-_ACTIVE_TOKENS: dict[str, str] = {}
 
 
 def _hash_password(password: str, salt: str | None = None) -> str:
@@ -53,7 +52,8 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
         if not verify_password(row["password_hash"], password):
             return None
         token = secrets.token_urlsafe(24)
-        _ACTIVE_TOKENS[token] = username
+        # 令牌落库：多 worker 进程间共享会话，压测横向扩容不致 401
+        db.execute(conn, "INSERT INTO operator_tokens(token, username) VALUES (?,?)", (token, row["username"]))
         return {
             "token": token,
             "username": row["username"],
@@ -63,23 +63,28 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
 
 
 def resolve_token(token: str | None) -> dict[str, Any]:
-    if not token or token not in _ACTIVE_TOKENS:
+    if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话失效")
-    username = _ACTIVE_TOKENS[token]
     with db.transaction() as conn:
         row = db.fetch_one(
             conn,
-            "SELECT id, username, display_name, role FROM operators WHERE username=?",
-            (username,),
+            """
+            SELECT o.id, o.username, o.display_name, o.role
+            FROM operator_tokens t JOIN operators o ON o.username = t.username
+            WHERE t.token=?
+            """,
+            (token,),
         )
         if not row:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="操作员不存在")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话失效")
         return db.row_to_dict(row) or {}
 
 
 def logout_token(token: str | None) -> None:
-    if token and token in _ACTIVE_TOKENS:
-        del _ACTIVE_TOKENS[token]
+    if not token:
+        return
+    with db.transaction() as conn:
+        db.execute(conn, "DELETE FROM operator_tokens WHERE token=?", (token,))
 
 
 def require_mesh_operator(token: str | None) -> dict[str, Any]:

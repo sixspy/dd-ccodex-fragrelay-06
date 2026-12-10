@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from backend.fragrelay import db
-from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst import bitmap, window_policy
 
 
 def open_or_get_session(
@@ -67,15 +67,13 @@ def close_stale_sessions(window_ms_default: int = 8000) -> int:
         rows = db.fetch_all(conn, "SELECT * FROM burst_sessions WHERE state='open'")
         now = datetime.utcnow()
         for row in rows:
-            opened = datetime.fromisoformat(row["opened_at"])
-            window = int(row["window_ms"] or window_ms_default)
-            if now - opened > timedelta(milliseconds=window * 3):
+            if window_policy.is_window_expired(row, now):
                 db.execute(
                     conn,
                     "UPDATE burst_sessions SET state='stale', closed_at=datetime('now') WHERE id=?",
                     (int(row["id"]),),
                 )
-                db.journal_event(conn, int(row["id"]), "session_stale", {"window_ms": window})
+                db.journal_event(conn, int(row["id"]), "session_stale", {"window_ms": int(row["window_ms"] or window_ms_default)})
                 closed += 1
     return closed
 
